@@ -15,7 +15,9 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Supabase Auth UUID; nullable during v2.7 -> v2.8 migration.
+    auth_user_id: Mapped[str | None] = mapped_column(String(36), unique=True, index=True, nullable=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     family_id: Mapped[int] = mapped_column(ForeignKey("families.id"), nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, default=True)
     role: Mapped[str] = mapped_column(String(30), default="admin")
