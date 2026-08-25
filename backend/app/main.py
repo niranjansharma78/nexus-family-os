@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, inspect, text, or_, and_
 from sqlalchemy.orm import Session
 from .auth import create_token, current_user, hash_password, verify_password
-from .database import Base, engine, get_db
+from .database import Base, engine, get_db, IS_SQLITE
 from .models import Budget, Category, Expense, Family, FamilyInvitation, User, Income, RecurringExpense, RecurringPayment, Investment, CreditCardAccount, LoanAccount, FinancialBill, UserProfile, FamilyDependent, FamilyMemberState, FinancialAccount, StatementImportBatch, StatementTransaction, SavingsGoal, GoalContribution, SurplusAllocationPlan, TaxProfile, SurplusGoalAllocation, TaxDeductionRecord, InvestmentTransaction, GoalInvestmentLink, SmsTransactionCandidate, TransactionLearningRule
 from .schemas import BudgetUpsert, ExpenseCreate, ExpenseUpdate, InviteRequest, JoinFamilyRequest, LoginRequest, RegisterRequest, IncomeCreate, RecurringExpenseCreate, RecurringPaymentCreate, InvestmentCreate, AutoBudgetConfirm, CreditCardCreate, LoanCreate, BillCreate, ProfileUpdate, FamilyDependentCreate, FamilyMemberLinkRequest, FamilyMemberInviteRequest, FinancialAccountCreate, StatementExpenseConfirm, StatementIncomeConfirm, SavingsGoalCreate, GoalContributionCreate, SurplusAllocationConfirm, TaxProfileUpsert, SurplusGoalAllocationInput, TaxDeductionCreate, InvestmentExecutionCreate, InvestmentValueUpdate, GoalInvestmentLinkCreate, SimpleGoalAllocationRequest, SimpleInvestmentAllocationRequest, CurrencyUpdate, StatementLoanConfirm, SmsCandidateImportRequest, SmsCandidateClassify, TransactionRuleUpsert
 from .transaction_intelligence import classify_basic, apply_rules, opposite_pair_query, normalize_text
@@ -311,73 +311,75 @@ def _normalize_statement_records(headers,rows):
         )
     return out
 
-Base.metadata.create_all(bind=engine)
+# v2.8: local SQLite keeps the historical lightweight migration path.
+# PostgreSQL/Supabase schema creation is deliberate via `python -m app.cloud_schema`.
+if IS_SQLITE:
+    Base.metadata.create_all(bind=engine)
 
-# Lightweight migrations for existing SQLite databases.
-with engine.begin() as conn:
-    inspector = inspect(engine)
-    family_cols = [c["name"] for c in inspector.get_columns("families")]
-    if "currency_code" not in family_cols:
-        conn.execute(text("ALTER TABLE families ADD COLUMN currency_code VARCHAR(10) DEFAULT 'INR'"))
-    user_cols = [c["name"] for c in inspector.get_columns("users")]
-    if "role" not in user_cols:
-        conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(30) DEFAULT 'admin'"))
-        conn.execute(text("UPDATE users SET role = CASE WHEN is_admin = 1 THEN 'admin' ELSE 'adult' END WHERE role IS NULL"))
-    if "subscription_plan" not in user_cols:
-        conn.execute(text("ALTER TABLE users ADD COLUMN subscription_plan VARCHAR(20) DEFAULT 'free'"))
-        # Existing local/pilot users were previously using the Plan Simulator to test
-        # premium features. Preserve that access during migration; newly registered
-        # users still default to FREE.
-        conn.execute(text("UPDATE users SET subscription_plan='ai'"))
-    expense_cols = [c["name"] for c in inspector.get_columns("expenses")]
-    if "source" not in expense_cols:
-        conn.execute(text("ALTER TABLE expenses ADD COLUMN source VARCHAR(30) DEFAULT 'manual'"))
-    if "budgets" in inspector.get_table_names():
-        budget_cols = [c["name"] for c in inspector.get_columns("budgets")]
-        if "scope_key" not in budget_cols:
-            conn.execute(text("ALTER TABLE budgets ADD COLUMN scope_key VARCHAR(80)"))
-    if "family_dependents" in inspector.get_table_names():
-        dep_cols = [c["name"] for c in inspector.get_columns("family_dependents")]
-        if "linked_user_id" not in dep_cols:
-            conn.execute(text("ALTER TABLE family_dependents ADD COLUMN linked_user_id INTEGER"))
-    if "family_invitations" in inspector.get_table_names():
-        inv_cols = [c["name"] for c in inspector.get_columns("family_invitations")]
-        if "family_member_id" not in inv_cols:
-            conn.execute(text("ALTER TABLE family_invitations ADD COLUMN family_member_id INTEGER"))
-    if "tax_profiles" in inspector.get_table_names():
-        tax_cols = [c["name"] for c in inspector.get_columns("tax_profiles")]
-        if "tax_reserve_mode" not in tax_cols:
-            conn.execute(text("ALTER TABLE tax_profiles ADD COLUMN tax_reserve_mode VARCHAR(20) DEFAULT 'amount'"))
-        if "tax_reserve_percent" not in tax_cols:
-            conn.execute(text("ALTER TABLE tax_profiles ADD COLUMN tax_reserve_percent FLOAT DEFAULT 0"))
-        if "taxpayer_type" not in tax_cols:
-            conn.execute(text("ALTER TABLE tax_profiles ADD COLUMN taxpayer_type VARCHAR(30) DEFAULT 'salary'"))
-    if "investments" in inspector.get_table_names():
-        inv_cols = [c["name"] for c in inspector.get_columns("investments")]
-        if "institution" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN institution VARCHAR(120) DEFAULT ''"))
-        if "risk_level" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN risk_level VARCHAR(20) DEFAULT 'medium'"))
-        if "investment_date" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN investment_date DATE"))
-        if "maturity_date" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN maturity_date DATE"))
-        if "units" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN units FLOAT DEFAULT 0"))
-        if "status" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN status VARCHAR(20) DEFAULT 'active'"))
-        if "source" not in inv_cols:
-            conn.execute(text("ALTER TABLE investments ADD COLUMN source VARCHAR(30) DEFAULT 'manual'"))
-    if "credit_cards" in inspector.get_table_names():
-        card_cols = [c["name"] for c in inspector.get_columns("credit_cards")]
-        if "statement_due" not in card_cols:
-            conn.execute(text("ALTER TABLE credit_cards ADD COLUMN statement_due FLOAT DEFAULT 0"))
-        if "payment_plan" not in card_cols:
-            conn.execute(text("ALTER TABLE credit_cards ADD COLUMN payment_plan VARCHAR(30) DEFAULT 'full'"))
-        if "custom_planned_payment" not in card_cols:
-            conn.execute(text("ALTER TABLE credit_cards ADD COLUMN custom_planned_payment FLOAT DEFAULT 0"))
-
-app = FastAPI(title="Nexus Family OS API", version="2.2.0")
+    # Lightweight migrations for existing SQLite databases.
+    with engine.begin() as conn:
+        inspector = inspect(engine)
+        family_cols = [c["name"] for c in inspector.get_columns("families")]
+        if "currency_code" not in family_cols:
+            conn.execute(text("ALTER TABLE families ADD COLUMN currency_code VARCHAR(10) DEFAULT 'INR'"))
+        user_cols = [c["name"] for c in inspector.get_columns("users")]
+        if "role" not in user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(30) DEFAULT 'admin'"))
+            conn.execute(text("UPDATE users SET role = CASE WHEN is_admin = 1 THEN 'admin' ELSE 'adult' END WHERE role IS NULL"))
+        if "subscription_plan" not in user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN subscription_plan VARCHAR(20) DEFAULT 'free'"))
+            # Existing local/pilot users were previously using the Plan Simulator to test
+            # premium features. Preserve that access during migration; newly registered
+            # users still default to FREE.
+            conn.execute(text("UPDATE users SET subscription_plan='ai'"))
+        expense_cols = [c["name"] for c in inspector.get_columns("expenses")]
+        if "source" not in expense_cols:
+            conn.execute(text("ALTER TABLE expenses ADD COLUMN source VARCHAR(30) DEFAULT 'manual'"))
+        if "budgets" in inspector.get_table_names():
+            budget_cols = [c["name"] for c in inspector.get_columns("budgets")]
+            if "scope_key" not in budget_cols:
+                conn.execute(text("ALTER TABLE budgets ADD COLUMN scope_key VARCHAR(80)"))
+        if "family_dependents" in inspector.get_table_names():
+            dep_cols = [c["name"] for c in inspector.get_columns("family_dependents")]
+            if "linked_user_id" not in dep_cols:
+                conn.execute(text("ALTER TABLE family_dependents ADD COLUMN linked_user_id INTEGER"))
+        if "family_invitations" in inspector.get_table_names():
+            inv_cols = [c["name"] for c in inspector.get_columns("family_invitations")]
+            if "family_member_id" not in inv_cols:
+                conn.execute(text("ALTER TABLE family_invitations ADD COLUMN family_member_id INTEGER"))
+        if "tax_profiles" in inspector.get_table_names():
+            tax_cols = [c["name"] for c in inspector.get_columns("tax_profiles")]
+            if "tax_reserve_mode" not in tax_cols:
+                conn.execute(text("ALTER TABLE tax_profiles ADD COLUMN tax_reserve_mode VARCHAR(20) DEFAULT 'amount'"))
+            if "tax_reserve_percent" not in tax_cols:
+                conn.execute(text("ALTER TABLE tax_profiles ADD COLUMN tax_reserve_percent FLOAT DEFAULT 0"))
+            if "taxpayer_type" not in tax_cols:
+                conn.execute(text("ALTER TABLE tax_profiles ADD COLUMN taxpayer_type VARCHAR(30) DEFAULT 'salary'"))
+        if "investments" in inspector.get_table_names():
+            inv_cols = [c["name"] for c in inspector.get_columns("investments")]
+            if "institution" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN institution VARCHAR(120) DEFAULT ''"))
+            if "risk_level" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN risk_level VARCHAR(20) DEFAULT 'medium'"))
+            if "investment_date" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN investment_date DATE"))
+            if "maturity_date" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN maturity_date DATE"))
+            if "units" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN units FLOAT DEFAULT 0"))
+            if "status" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN status VARCHAR(20) DEFAULT 'active'"))
+            if "source" not in inv_cols:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN source VARCHAR(30) DEFAULT 'manual'"))
+        if "credit_cards" in inspector.get_table_names():
+            card_cols = [c["name"] for c in inspector.get_columns("credit_cards")]
+            if "statement_due" not in card_cols:
+                conn.execute(text("ALTER TABLE credit_cards ADD COLUMN statement_due FLOAT DEFAULT 0"))
+            if "payment_plan" not in card_cols:
+                conn.execute(text("ALTER TABLE credit_cards ADD COLUMN payment_plan VARCHAR(30) DEFAULT 'full'"))
+            if "custom_planned_payment" not in card_cols:
+                conn.execute(text("ALTER TABLE credit_cards ADD COLUMN custom_planned_payment FLOAT DEFAULT 0"))
+app = FastAPI(title="Nexus Family OS API", version="2.8.0")
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_credentials=True,
     allow_methods=["*"], allow_headers=["*"],
