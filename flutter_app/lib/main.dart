@@ -24,6 +24,21 @@ Future<void> main() async {
   runApp(const NexusApp());
 }
 
+String nexusAuthMessage(Object error){
+  final raw=error.toString().toLowerCase();
+  if(raw.contains('failed host lookup') || raw.contains('socketexception') ||
+     raw.contains('authretryablefetchexception')){
+    return 'Unable to reach the secure login service. Check your internet connection and try again.';
+  }
+  if(raw.contains('not authenticated'))return 'Your login session expired. Please sign in again.';
+  if(raw.contains('invalid login credentials'))return 'Email or password is incorrect.';
+  if(raw.contains('email not confirmed'))return 'Please verify your email before signing in.';
+  if(raw.contains('user already registered') || raw.contains('already been registered')){
+    return 'An account already exists for this email. Sign in instead.';
+  }
+  return 'We could not complete sign-in. Please try again.';
+}
+
 class NexusAuth {
   static SupabaseClient get client=>Supabase.instance.client;
   static Future<void> signOut()async{
@@ -90,13 +105,18 @@ class Api {
   }
 
   static String? token;
-  static Map<String, String> get headers => {
-    'Content-Type': 'application/json',
-    if (token != null) 'Authorization': 'Bearer $token'
-  };
+  static Future<Map<String,String>> _headers() async {
+    final session=Supabase.instance.client.auth.currentSession;
+    final liveToken=session?.accessToken ?? token;
+    if(liveToken!=null && liveToken.isNotEmpty) token=liveToken;
+    return {
+      'Content-Type':'application/json',
+      if(liveToken!=null && liveToken.isNotEmpty)'Authorization':'Bearer $liveToken',
+    };
+  }
 
   static Future<dynamic> post(String path, Map<String, dynamic> body) async {
-    final r = await http.post(Uri.parse('$baseUrl$path'), headers: headers, body: jsonEncode(body));
+    final r = await http.post(Uri.parse('$baseUrl$path'), headers: await _headers(), body: jsonEncode(body));
     if (r.statusCode >= 400) {
       dynamic msg = r.body;
       try { msg = jsonDecode(r.body)['detail'] ?? r.body; } catch (_) {}
@@ -106,7 +126,7 @@ class Api {
   }
 
   static Future<dynamic> get(String path) async {
-    final r = await http.get(Uri.parse('$baseUrl$path'), headers: headers);
+    final r = await http.get(Uri.parse('$baseUrl$path'), headers: await _headers());
     if (r.statusCode >= 400) {
       dynamic msg = r.body;
       try { msg = jsonDecode(r.body)['detail'] ?? r.body; } catch (_) {}
@@ -116,7 +136,7 @@ class Api {
   }
 
   static Future<dynamic> put(String path, Map<String, dynamic> body) async {
-    final r = await http.put(Uri.parse('$baseUrl$path'), headers: headers, body: jsonEncode(body));
+    final r = await http.put(Uri.parse('$baseUrl$path'), headers: await _headers(), body: jsonEncode(body));
     if (r.statusCode >= 400) {
       dynamic msg = r.body;
       try { msg = jsonDecode(r.body)['detail'] ?? r.body; } catch (_) {}
@@ -126,7 +146,7 @@ class Api {
   }
 
   static Future<dynamic> delete(String path) async {
-    final r = await http.delete(Uri.parse('$baseUrl$path'), headers: headers);
+    final r = await http.delete(Uri.parse('$baseUrl$path'), headers: await _headers());
     if (r.statusCode >= 400) {
       dynamic msg = r.body;
       try { msg = jsonDecode(r.body)['detail'] ?? r.body; } catch (_) {}
@@ -138,7 +158,9 @@ class Api {
   static Future<dynamic> uploadFile(String path, PickedLocalFile file) async {
     if(file.bytes.isEmpty) throw Exception('File data could not be read');
     final req=http.MultipartRequest('POST',Uri.parse('$baseUrl$path'));
-    if(token!=null)req.headers['Authorization']='Bearer $token';
+    final liveHeaders=await _headers();
+    final authHeader=liveHeaders['Authorization'];
+    if(authHeader!=null)req.headers['Authorization']=authHeader;
     req.files.add(http.MultipartFile.fromBytes('file',file.bytes,filename:file.name));
     final streamed=await req.send();
     final r=await http.Response.fromStream(streamed);
@@ -151,9 +173,9 @@ class Api {
   }
 
   static Future<Uint8List> downloadBytes(String path) async {
-    final r=await http.get(Uri.parse('$baseUrl$path'),headers:{
-      if(token!=null)'Authorization':'Bearer $token'
-    });
+    final r=await http.get(
+      Uri.parse('$baseUrl$path'),
+      headers:await _headers());
     if(r.statusCode>=400){
       dynamic msg=r.body;
       try{msg=jsonDecode(r.body)['detail']??r.body;}catch(_){}
@@ -487,10 +509,14 @@ class _NexusSplashGateState extends State<NexusSplashGate>{
     if(session!=null){
       Api.token=session.accessToken;
       try{
-        await Api.get('/me');
-        next=await NexusOnboarding.isDone()
-          ?const DashboardPage()
-          :const NexusSetupWizard();
+        final me=Map<String,dynamic>.from(await Api.get('/me'));
+        if(me['member_setup_required']==true){
+          next=const MemberSetupWizard();
+        }else{
+          next=await NexusOnboarding.isDone()
+            ?const DashboardPage()
+            :const NexusSetupWizard();
+        }
       }catch(_){
         await NexusAuth.signOut();
       }
@@ -607,15 +633,17 @@ class _LoginPageState extends State<LoginPage> {
         email:email.text.trim(),password:password.text);
       if(response.session==null)throw Exception('Supabase did not return a session');
       Api.token=response.session!.accessToken;
-      await Api.get('/me');
+      final me=Map<String,dynamic>.from(await Api.get('/me'));
       if(mounted){
         final done=await NexusOnboarding.isDone();
         Navigator.pushReplacement(
           context,MaterialPageRoute(
-            builder:(_)=>done?const DashboardPage():const NexusSetupWizard()));
+            builder:(_)=>me['member_setup_required']==true
+              ?const MemberSetupWizard()
+              :(done?const DashboardPage():const NexusSetupWizard())));
       }
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(nexusAuthMessage(e))));
     } finally {
       if (mounted) setState(() => loading = false);
     }
@@ -773,13 +801,27 @@ class _RegisterPageState extends State<RegisterPage> {
           'currency_code':CurrencyState.code,
         });
       if(response.session==null){
-        throw Exception('Account created. Confirm the email before signing in.');
+        if(!mounted)return;
+        await showDialog(
+          context:context,
+          barrierDismissible:false,
+          builder:(d)=>AlertDialog(
+            icon:const Icon(Icons.mark_email_read_rounded,size:42,color:Color(0xFF285FD7)),
+            title:const Text('Check your email'),
+            content:Text(
+              'Your Nexus account has been created. Verify ${email.text.trim()} and then sign in.',
+              textAlign:TextAlign.center),
+            actions:[FilledButton(
+              onPressed:()=>Navigator.pop(d),
+              child:const Text('Back to sign in'))]));
+        if(mounted)Navigator.pop(context);
+        return;
       }
       Api.token=response.session!.accessToken;
       await Api.get('/me');
       if (mounted) Navigator.pushAndRemoveUntil(context, MaterialPageRoute(builder: (_) => const DashboardPage()), (_) => false);
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(nexusAuthMessage(e))));
     } finally {
       if (mounted) setState(() => loading = false);
     }
@@ -934,6 +976,458 @@ class TimeAwareHomeHero extends StatelessWidget{
   }
 }
 
+class MemberSetupWizard extends StatefulWidget{
+  const MemberSetupWizard({super.key});
+  @override State<MemberSetupWizard> createState()=>_MemberSetupWizardState();
+}
+class _MemberSetupWizardState extends State<MemberSetupWizard>{
+  Map<String,dynamic>? me;
+  final name=TextEditingController();
+  final occupationDetail=TextEditingController();
+  final insurer=TextEditingController();
+  final healthCover=TextEditingController();
+
+  String gender='';
+  String occupationType='';
+  String healthStatus='Not specified';
+  DateTime? dob;
+  DateTime? healthRenewal;
+  int step=0;
+  bool loading=true,saving=false;
+
+  @override void initState(){super.initState();_load();}
+  @override void dispose(){
+    name.dispose();
+    occupationDetail.dispose();
+    insurer.dispose();
+    healthCover.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load()async{
+    try{
+      final d=Map<String,dynamic>.from(await Api.get('/me'));
+      if(!mounted)return;
+      PlanState.fromServer(d['subscription_plan']);
+      name.text='${d['name']??''}';
+      occupationDetail.text='${d['occupation_detail']??''}';
+      insurer.text='${d['health_insurer']??''}';
+      final cover=((d['health_cover_amount'] as num?)??0).toDouble();
+      healthCover.text=cover>0?cover.toStringAsFixed(0):'';
+      gender='${d['gender']??''}';
+      occupationType='${d['occupation_type']??''}';
+      healthStatus='${d['health_insurance_status']??'Not specified'}';
+      final rawDob=d['dob'];
+      if(rawDob!=null && '$rawDob'.isNotEmpty)dob=DateTime.tryParse('$rawDob');
+      final rawRenew=d['health_renewal_date'];
+      if(rawRenew!=null && '$rawRenew'.isNotEmpty){
+        healthRenewal=DateTime.tryParse('$rawRenew');
+      }
+      setState((){me=d;loading=false;});
+    }catch(_){
+      if(mounted)setState(()=>loading=false);
+    }
+  }
+
+  Future<DateTime?> _pickDate(DateTime? current,{bool dobMode=false})async{
+    final now=DateTime.now();
+    return showDatePicker(
+      context:context,
+      initialDate:current??(dobMode?DateTime(now.year-30,now.month,now.day):now),
+      firstDate:dobMode?DateTime(1920):DateTime(now.year-1),
+      lastDate:dobMode?now:DateTime(now.year+20));
+  }
+
+  bool _validateStep(){
+    if(step==0){
+      if(name.text.trim().isEmpty){
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content:Text('Please enter your name.')));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void next(){
+    if(!_validateStep())return;
+    if(step<3)setState(()=>step++);
+  }
+
+  void back(){
+    if(step>0)setState(()=>step--);
+  }
+
+  Future<void> save()async{
+    if(!_validateStep())return;
+    setState(()=>saving=true);
+    try{
+      final cover=double.tryParse(healthCover.text.trim())??0;
+      await Api.put('/profile',{
+        'name':name.text.trim(),
+        'gender':gender,
+        'dob':dob==null?null:DateFormat('yyyy-MM-dd').format(dob!),
+        'relationship':'${me?['relationship']??'Family Member'}',
+        'occupation_type':occupationType,
+        'occupation_detail':occupationDetail.text.trim(),
+        'health_insurance_status':healthStatus,
+        'health_insurer':insurer.text.trim(),
+        'health_cover_amount':cover,
+        'health_renewal_date':healthRenewal==null
+          ?null
+          :DateFormat('yyyy-MM-dd').format(healthRenewal!),
+        'photo_path':'${me?['photo_path']??''}',
+        'parent_user_id':me?['parent_user_id'],
+        'spouse_user_id':me?['spouse_user_id'],
+      });
+      if(!mounted)return;
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(builder:(_)=>const DashboardPage()),
+        (_)=>false);
+    }catch(_){
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content:Text('Could not save setup. Please try again.')));
+    }finally{
+      if(mounted)setState(()=>saving=false);
+    }
+  }
+
+  Widget _progress(){
+    return Row(children:List.generate(4,(i)=>Expanded(
+      child:Container(
+        height:5,
+        margin:EdgeInsets.only(right:i<3?6:0),
+        decoration:BoxDecoration(
+          borderRadius:BorderRadius.circular(5),
+          color:i<=step?const Color(0xFF285FD7):const Color(0xFFE4EAF2))))));
+  }
+
+  Widget _identityStep(){
+    return Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+      const Text('About you',
+        style:TextStyle(fontSize:22,fontWeight:FontWeight.w900)),
+      const SizedBox(height:5),
+      const Text(
+        'These details help personalise reminders, planning and family insights.',
+        style:TextStyle(color:Color(0xFF687386),height:1.4)),
+      const SizedBox(height:18),
+      Card(child:Padding(
+        padding:const EdgeInsets.all(16),
+        child:Column(children:[
+          Row(children:[
+            const CircleAvatar(
+              radius:30,
+              child:Icon(Icons.person_rounded,size:34)),
+            const SizedBox(width:12),
+            Expanded(child:Column(
+              crossAxisAlignment:CrossAxisAlignment.start,
+              children:[
+                Text('${me?['relationship']??'Family Member'}',
+                  style:const TextStyle(fontWeight:FontWeight.w900)),
+                Text('${me?['email']??''}',
+                  overflow:TextOverflow.ellipsis,
+                  style:const TextStyle(fontSize:11,color:Color(0xFF687386))),
+              ])),
+            const Text('Photo later',
+              style:TextStyle(fontSize:10,color:Color(0xFF7A8494))),
+          ]),
+          const SizedBox(height:14),
+          TextField(
+            controller:name,
+            textInputAction:TextInputAction.next,
+            decoration:const InputDecoration(
+              labelText:'Your name',
+              prefixIcon:Icon(Icons.badge_outlined))),
+          const SizedBox(height:12),
+          DropdownButtonFormField<String>(
+            initialValue:gender.isEmpty?null:gender,
+            decoration:const InputDecoration(
+              labelText:'Gender',
+              prefixIcon:Icon(Icons.person_outline_rounded)),
+            items:const [
+              DropdownMenuItem(value:'Male',child:Text('Male')),
+              DropdownMenuItem(value:'Female',child:Text('Female')),
+              DropdownMenuItem(value:'Other',child:Text('Other')),
+              DropdownMenuItem(value:'Prefer not to say',child:Text('Prefer not to say')),
+            ],
+            onChanged:(v)=>setState(()=>gender=v??'')),
+          const SizedBox(height:12),
+          InkWell(
+            onTap:()async{
+              final picked=await _pickDate(dob,dobMode:true);
+              if(picked!=null)setState(()=>dob=picked);
+            },
+            child:InputDecorator(
+              decoration:const InputDecoration(
+                labelText:'Date of birth',
+                prefixIcon:Icon(Icons.cake_outlined)),
+              child:Text(
+                dob==null
+                  ?'Select date'
+                  :DateFormat('dd MMM yyyy').format(dob!)))),
+        ]))),
+    ]);
+  }
+
+  Widget _workStep(){
+    return Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+      const Text('Work & life',
+        style:TextStyle(fontSize:22,fontWeight:FontWeight.w900)),
+      const SizedBox(height:5),
+      const Text(
+        'Occupation helps Nexus tailor cash-flow, tax and future-planning suggestions.',
+        style:TextStyle(color:Color(0xFF687386),height:1.4)),
+      const SizedBox(height:18),
+      Card(child:Padding(
+        padding:const EdgeInsets.all(16),
+        child:Column(children:[
+          DropdownButtonFormField<String>(
+            initialValue:occupationType.isEmpty?null:occupationType,
+            decoration:const InputDecoration(
+              labelText:'Occupation',
+              prefixIcon:Icon(Icons.work_outline_rounded)),
+            items:const [
+              DropdownMenuItem(value:'Salaried',child:Text('Salaried')),
+              DropdownMenuItem(value:'Business',child:Text('Business')),
+              DropdownMenuItem(value:'Student',child:Text('Student')),
+              DropdownMenuItem(value:'Homemaker',child:Text('Homemaker')),
+              DropdownMenuItem(value:'Retired',child:Text('Retired')),
+              DropdownMenuItem(value:'Other',child:Text('Other')),
+            ],
+            onChanged:(v)=>setState(()=>occupationType=v??'')),
+          const SizedBox(height:12),
+          TextField(
+            controller:occupationDetail,
+            maxLines:2,
+            decoration:const InputDecoration(
+              labelText:'Occupation details (optional)',
+              hintText:'Company, business type, course, etc.',
+              prefixIcon:Icon(Icons.edit_note_rounded))),
+        ]))),
+      const SizedBox(height:12),
+      Container(
+        padding:const EdgeInsets.all(14),
+        decoration:BoxDecoration(
+          color:const Color(0xFFF5F8FC),
+          borderRadius:BorderRadius.circular(16)),
+        child:const Row(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          Icon(Icons.info_outline_rounded,color:Color(0xFF285FD7)),
+          SizedBox(width:10),
+          Expanded(child:Text(
+            'Family budgets, bank accounts and shared commitments are already connected. You do not need to set them up again.',
+            style:TextStyle(fontSize:12,color:Color(0xFF526070),height:1.4))),
+        ])),
+    ]);
+  }
+
+  Widget _healthStep(){
+    final insured=healthStatus=='Insured';
+    return Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+      const Text('Health protection',
+        style:TextStyle(fontSize:22,fontWeight:FontWeight.w900)),
+      const SizedBox(height:5),
+      const Text(
+        'Optional health-cover details help Nexus surface renewal reminders and family protection gaps.',
+        style:TextStyle(color:Color(0xFF687386),height:1.4)),
+      const SizedBox(height:18),
+      Card(child:Padding(
+        padding:const EdgeInsets.all(16),
+        child:Column(children:[
+          DropdownButtonFormField<String>(
+            initialValue:healthStatus,
+            decoration:const InputDecoration(
+              labelText:'Health insurance status',
+              prefixIcon:Icon(Icons.health_and_safety_outlined)),
+            items:const [
+              DropdownMenuItem(value:'Not specified',child:Text('Not specified')),
+              DropdownMenuItem(value:'Insured',child:Text('Insured')),
+              DropdownMenuItem(value:'Not insured',child:Text('Not insured')),
+            ],
+            onChanged:(v)=>setState(()=>healthStatus=v??'Not specified')),
+          if(insured)...[
+            const SizedBox(height:12),
+            TextField(
+              controller:insurer,
+              decoration:const InputDecoration(
+                labelText:'Insurer',
+                prefixIcon:Icon(Icons.apartment_rounded))),
+            const SizedBox(height:12),
+            TextField(
+              controller:healthCover,
+              keyboardType:TextInputType.number,
+              decoration:InputDecoration(
+                labelText:'Cover amount',
+                prefixIcon:Padding(
+                  padding:const EdgeInsets.all(16),
+                  child:Text(CurrencyState.symbol,
+                    style:const TextStyle(fontWeight:FontWeight.w800))))),
+            const SizedBox(height:12),
+            InkWell(
+              onTap:()async{
+                final picked=await _pickDate(healthRenewal);
+                if(picked!=null)setState(()=>healthRenewal=picked);
+              },
+              child:InputDecorator(
+                decoration:const InputDecoration(
+                  labelText:'Renewal date',
+                  prefixIcon:Icon(Icons.event_repeat_rounded)),
+                child:Text(
+                  healthRenewal==null
+                    ?'Select date'
+                    :DateFormat('dd MMM yyyy').format(healthRenewal!)))),
+          ],
+        ]))),
+      const SizedBox(height:12),
+      const Text(
+        'You can update or remove these details anytime from your profile.',
+        textAlign:TextAlign.center,
+        style:TextStyle(fontSize:11,color:Color(0xFF7A8494))),
+    ]);
+  }
+
+  Widget _financeStep(){
+    final unlocked=PlanState.allows(NexusPlan.plus);
+    return Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+      const Text('Connect your finances',
+        style:TextStyle(fontSize:22,fontWeight:FontWeight.w900)),
+      const SizedBox(height:5),
+      const Text(
+        'Optional. Connect your own banking data to reduce manual entry and improve reconciliation.',
+        style:TextStyle(color:Color(0xFF687386),height:1.4)),
+      const SizedBox(height:18),
+      Card(child:Padding(
+        padding:const EdgeInsets.all(16),
+        child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+          Row(children:[
+            Container(
+              padding:const EdgeInsets.all(10),
+              decoration:BoxDecoration(
+                color:const Color(0xFFEAF2FF),
+                borderRadius:BorderRadius.circular(14)),
+              child:const Icon(Icons.account_balance_rounded,color:Color(0xFF285FD7))),
+            const SizedBox(width:12),
+            const Expanded(child:Column(
+              crossAxisAlignment:CrossAxisAlignment.start,
+              children:[
+                Text('Bank accounts & statements',
+                  style:TextStyle(fontWeight:FontWeight.w900)),
+                SizedBox(height:3),
+                Text(
+                  'Add accounts, import statements and reconcile transactions.',
+                  style:TextStyle(fontSize:11.5,color:Color(0xFF687386))),
+              ])),
+            if(!unlocked)
+              const Chip(label:Text('PLUS')),
+          ]),
+          const SizedBox(height:16),
+          if(unlocked)
+            FilledButton.icon(
+              onPressed:()=>Navigator.push(
+                context,
+                MaterialPageRoute(builder:(_)=>const AccountsStatementsPage())),
+              icon:const Icon(Icons.add_link_rounded),
+              label:const Text('Connect / add bank account'))
+          else
+            FilledButton.icon(
+              onPressed:()=>Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder:(_)=>const PremiumPreviewPage(
+                    title:'Connect your finances',
+                    description:'Nexus Plus unlocks bank accounts, statement import and transaction reconciliation for your family.',
+                    requiredPlan:NexusPlan.plus))),
+              icon:const Icon(Icons.workspace_premium_rounded),
+              label:const Text('View Nexus Plus')),
+          const SizedBox(height:8),
+          const Text(
+            'You can skip this now and connect later from Accounts & Bank Statements.',
+            textAlign:TextAlign.center,
+            style:TextStyle(fontSize:10.5,color:Color(0xFF7A8494),height:1.35)),
+        ]))),
+      const SizedBox(height:12),
+      Container(
+        padding:const EdgeInsets.all(14),
+        decoration:BoxDecoration(
+          color:const Color(0xFFF5F8FC),
+          borderRadius:BorderRadius.circular(16)),
+        child:Row(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          const Icon(Icons.family_restroom_rounded,color:Color(0xFF285FD7)),
+          const SizedBox(width:10),
+          Expanded(child:Text(
+            PlanState.current==NexusPlan.free
+              ?'Your family is currently on Free. A family Plus or AI entitlement can unlock shared premium finance tools for linked members.'
+              :'Your family ${PlanState.label} entitlement is active on this account.',
+            style:const TextStyle(fontSize:12,color:Color(0xFF526070),height:1.4))),
+        ])),
+    ]);
+  }
+
+  @override Widget build(BuildContext c){
+    if(loading)return const Scaffold(body:Center(child:CircularProgressIndicator()));
+    final family='${me?['family_name']??'your family'}';
+    final pages=[_identityStep(),_workStep(),_healthStep(),_financeStep()];
+
+    return Scaffold(
+      body:SafeArea(
+        child:Center(
+          child:SingleChildScrollView(
+            padding:const EdgeInsets.all(22),
+            child:ConstrainedBox(
+              constraints:const BoxConstraints(maxWidth:540),
+              child:Column(
+                crossAxisAlignment:CrossAxisAlignment.stretch,
+                children:[
+                  const Align(
+                    alignment:Alignment.center,
+                    child:NexusBrandMark(size:68)),
+                  const SizedBox(height:12),
+                  Text(
+                    step==0?'Welcome to $family':'Complete your profile',
+                    textAlign:TextAlign.center,
+                    style:const TextStyle(fontSize:26,fontWeight:FontWeight.w900)),
+                  const SizedBox(height:12),
+                  _progress(),
+                  const SizedBox(height:22),
+                  AnimatedSwitcher(
+                    duration:const Duration(milliseconds:220),
+                    child:KeyedSubtree(
+                      key:ValueKey(step),
+                      child:pages[step])),
+                  const SizedBox(height:20),
+                  Row(children:[
+                    if(step>0)...[
+                      Expanded(child:OutlinedButton(
+                        onPressed:saving?null:back,
+                        child:const Text('Back'))),
+                      const SizedBox(width:10),
+                    ],
+                    Expanded(
+                      flex:2,
+                      child:FilledButton.icon(
+                        onPressed:saving?null:(step<3?next:save),
+                        icon:saving
+                          ?const SizedBox(
+                            width:18,height:18,
+                            child:CircularProgressIndicator(strokeWidth:2))
+                          :Icon(step<3
+                            ?Icons.arrow_forward_rounded
+                            :Icons.check_circle_outline_rounded),
+                        label:Text(
+                          saving
+                            ?'Saving...'
+                            :(step<3?'Continue':'Finish setup')))),
+                  ]),
+                  const SizedBox(height:10),
+                  Text(
+                    'Step ${step+1} of 4',
+                    textAlign:TextAlign.center,
+                    style:const TextStyle(fontSize:10.5,color:Color(0xFF7A8494))),
+                ]))))));
+  }
+}
+
+
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
   @override State<DashboardPage> createState() => _DashboardPageState();
@@ -1012,7 +1506,7 @@ class _DashboardPageState extends State<DashboardPage> {
       if(mounted)ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content:Text('Monthly report downloaded')));
     }catch(e){
-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(nexusAuthMessage(e))));
     }
   }
 
@@ -1039,7 +1533,7 @@ class _DashboardPageState extends State<DashboardPage> {
       if(mounted)setState(()=>CurrencyState.setCode(chosen));
       await load();
     }catch(e){
-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(nexusAuthMessage(e))));
     }
   }
 
@@ -2005,7 +2499,7 @@ class _AddExpensePageState extends State<AddExpensePage> {
       NexusRefresh.expenseChanged();
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(nexusAuthMessage(e))));
     } finally {
       if (mounted) setState(() => saving = false);
     }
@@ -2153,41 +2647,273 @@ class _AddExpensePageState extends State<AddExpensePage> {
 }
 
 
-class JoinFamilyPage extends StatefulWidget {
+class JoinFamilyPage extends StatefulWidget{
   const JoinFamilyPage({super.key});
-  @override State<JoinFamilyPage> createState() => _JoinFamilyPageState();
+  @override State<JoinFamilyPage> createState()=>_JoinFamilyPageState();
 }
-class _JoinFamilyPageState extends State<JoinFamilyPage> {
-  final name=TextEditingController(), email=TextEditingController(), password=TextEditingController(), code=TextEditingController();
+class _JoinFamilyPageState extends State<JoinFamilyPage>{
+  final code=TextEditingController();
+  final email=TextEditingController();
+  final password=TextEditingController();
+  final name=TextEditingController();
+
   bool loading=false;
-  Future<void> join() async {
-    setState(()=>loading=true);
-    try {
-      final d=await Api.post('/auth/join-family', {'name':name.text.trim(),'email':email.text.trim(),'password':password.text,'invite_code':code.text.trim().toUpperCase()});
-      Api.token=d['access_token'];
-      if(mounted) Navigator.pushAndRemoveUntil(context,MaterialPageRoute(builder:(_)=>const DashboardPage()),(_)=>false);
-    } catch(e) {
-      if(mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e.toString())));
-    } finally { if(mounted) setState(()=>loading=false); }
+  bool obscure=true;
+  bool createMode=false;
+
+  bool get signedIn=>Supabase.instance.client.auth.currentSession!=null;
+
+  Future<Session?> _ensureSession() async {
+    final existing=Supabase.instance.client.auth.currentSession;
+    if(existing!=null)return existing;
+
+    final mail=email.text.trim();
+    if(mail.isEmpty || password.text.isEmpty){
+      throw Exception('Enter the invited email and password.');
+    }
+
+    if(createMode){
+      if(name.text.trim().isEmpty){
+        throw Exception('Enter your name.');
+      }
+      final response=await Supabase.instance.client.auth.signUp(
+        email:mail,
+        password:password.text,
+        data:{
+          'full_name':name.text.trim(),
+          'family_name':'Temporary Family',
+          'currency_code':CurrencyState.code,
+        });
+      if(response.session==null){
+        throw Exception(
+          'Account created. Verify your email, then return and sign in to join.');
+      }
+      return response.session;
+    }
+
+    final response=await Supabase.instance.client.auth.signInWithPassword(
+      email:mail,
+      password:password.text);
+    return response.session;
   }
-  @override Widget build(BuildContext c)=>Scaffold(
-    appBar:AppBar(title:const Text('Join Family',style:TextStyle(fontWeight:FontWeight.w800))),
-    body:Center(child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:560),child:ListView(
-      padding:const EdgeInsets.all(20),children:[
-        const Text('Use the invite code shared by your family admin.',style:TextStyle(color:Color(0xFF687386))),
-        const SizedBox(height:18),
-        TextField(controller:name,decoration:InputDecoration(labelText:'Your name',prefixIcon:Icon(Icons.person_outline))),
-        const SizedBox(height:12),
-        TextField(controller:email,decoration:InputDecoration(labelText:'Email',prefixIcon:Icon(Icons.mail_outline))),
-        const SizedBox(height:12),
-        TextField(controller:password,obscureText:true,decoration:InputDecoration(labelText:'Password',prefixIcon:Icon(Icons.lock_outline))),
-        const SizedBox(height:12),
-        TextField(controller:code,textCapitalization:TextCapitalization.characters,decoration:InputDecoration(labelText:'Invite code',prefixIcon:Icon(Icons.key_rounded))),
-        const SizedBox(height:20),
-        SizedBox(height:52,child:FilledButton(onPressed:loading?null:join,child:Text(loading?'Joining...':'Join family'))),
-      ]))),
-  );
+
+  Future<void> join()async{
+    final value=code.text.trim().toUpperCase();
+    if(value.isEmpty){
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content:Text('Enter the invitation code.')));
+      return;
+    }
+
+    setState(()=>loading=true);
+    try{
+      final session=await _ensureSession();
+      if(session==null)throw Exception('Could not establish login session.');
+
+      Api.token=session.accessToken;
+
+      // Provision/link the Nexus application profile first.
+      await Api.get('/me');
+
+      // Then move/link that cloud identity into the invited family.
+      await Api.post('/family/invitations/accept',{'invite_code':value});
+      NexusRefresh.familyChanged();
+
+      if(!mounted)return;
+      await showDialog(
+        context:context,
+        barrierDismissible:false,
+        builder:(d)=>AlertDialog(
+          icon:const Icon(
+            Icons.family_restroom_rounded,
+            size:42,
+            color:Color(0xFF168A72)),
+          title:const Text('Family joined'),
+          content:const Text(
+            'Your Nexus account is now linked to this family. Family data will sync across your devices.',
+            textAlign:TextAlign.center),
+          actions:[
+            FilledButton(
+              onPressed:()=>Navigator.pop(d),
+              child:const Text('Continue'))
+          ]));
+
+      if(mounted){
+        final me=Map<String,dynamic>.from(await Api.get('/me'));
+        Navigator.pushAndRemoveUntil(
+          context,
+          MaterialPageRoute(
+            builder:(_)=>me['member_setup_required']==true
+              ?const MemberSetupWizard()
+              :const DashboardPage()),
+          (_)=>false);
+      }
+    }catch(e){
+      final raw=e.toString();
+      final lower=raw.toLowerCase();
+      String message;
+
+      if(raw.contains('different email')){
+        message='This invitation belongs to another email. Use the exact email that was invited.';
+      }else if(raw.contains('Valid invitation not found')){
+        message='That invitation code is invalid, cancelled, or has already been used.';
+      }else if(lower.contains('invalid login credentials')){
+        message='No matching login was found. If this is your first time, choose Create account below.';
+      }else if(lower.contains('user already registered') ||
+               lower.contains('already been registered')){
+        message='An account already exists for this email. Switch to Sign in and use your existing password.';
+      }else if(lower.contains('email not confirmed') ||
+               lower.contains('verify your email')){
+        message='Verify this email first, then return and sign in to join the family.';
+      }else if(raw.contains('Enter the invited email')){
+        message='Enter the invited email and password.';
+      }else if(raw.contains('Enter your name')){
+        message='Enter your name to create the account.';
+      }else{
+        message='Could not join family. ${raw.replaceFirst('Exception: ', '')}';
+      }
+
+      if(mounted){
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content:Text(message),
+            duration:const Duration(seconds:7)));
+      }
+    }finally{
+      if(mounted)setState(()=>loading=false);
+    }
+  }
+
+  @override void dispose(){
+    code.dispose();
+    email.dispose();
+    password.dispose();
+    name.dispose();
+    super.dispose();
+  }
+
+  @override Widget build(BuildContext c){
+    final hasSession=signedIn;
+    final currentEmail=Supabase.instance.client.auth.currentUser?.email ?? '';
+
+    return Scaffold(
+      appBar:AppBar(title:const Text('Join a family')),
+      body:SafeArea(
+        child:Center(
+          child:SingleChildScrollView(
+            padding:const EdgeInsets.all(24),
+            child:ConstrainedBox(
+              constraints:const BoxConstraints(maxWidth:460),
+              child:Column(
+                crossAxisAlignment:CrossAxisAlignment.stretch,
+                children:[
+                  const Icon(
+                    Icons.family_restroom_rounded,
+                    size:58,
+                    color:Color(0xFF285FD7)),
+                  const SizedBox(height:16),
+                  const Text(
+                    'Join your family',
+                    textAlign:TextAlign.center,
+                    style:TextStyle(
+                      fontSize:26,
+                      fontWeight:FontWeight.w900)),
+                  const SizedBox(height:8),
+
+                  Text(
+                    hasSession
+                      ?'Signed in as $currentEmail. Enter the invitation code.'
+                      :createMode
+                        ?'Create your Nexus login using the same email that received the invitation.'
+                        :'Already have a Nexus account? Sign in with the invited email.',
+                    textAlign:TextAlign.center,
+                    style:const TextStyle(
+                      color:Color(0xFF687386),
+                      height:1.45)),
+                  const SizedBox(height:22),
+
+                  if(!hasSession)...[
+                    SegmentedButton<bool>(
+                      segments:const [
+                        ButtonSegment<bool>(
+                          value:false,
+                          icon:Icon(Icons.login_rounded),
+                          label:Text('Sign in')),
+                        ButtonSegment<bool>(
+                          value:true,
+                          icon:Icon(Icons.person_add_alt_1_rounded),
+                          label:Text('Create account')),
+                      ],
+                      selected:{createMode},
+                      onSelectionChanged:(v)=>setState(()=>createMode=v.first)),
+                    const SizedBox(height:16),
+
+                    if(createMode)...[
+                      TextField(
+                        controller:name,
+                        textInputAction:TextInputAction.next,
+                        decoration:const InputDecoration(
+                          labelText:'Your name',
+                          prefixIcon:Icon(Icons.person_outline_rounded))),
+                      const SizedBox(height:12),
+                    ],
+
+                    TextField(
+                      controller:email,
+                      keyboardType:TextInputType.emailAddress,
+                      textInputAction:TextInputAction.next,
+                      decoration:const InputDecoration(
+                        labelText:'Invited email',
+                        prefixIcon:Icon(Icons.mail_outline_rounded))),
+                    const SizedBox(height:12),
+
+                    TextField(
+                      controller:password,
+                      obscureText:obscure,
+                      textInputAction:TextInputAction.next,
+                      decoration:InputDecoration(
+                        labelText:createMode?'Create password':'Password',
+                        prefixIcon:const Icon(Icons.lock_outline_rounded),
+                        suffixIcon:IconButton(
+                          onPressed:()=>setState(()=>obscure=!obscure),
+                          icon:Icon(
+                            obscure
+                              ?Icons.visibility_outlined
+                              :Icons.visibility_off_outlined)))),
+                    const SizedBox(height:16),
+                  ],
+
+                  TextField(
+                    controller:code,
+                    textCapitalization:TextCapitalization.characters,
+                    textAlign:TextAlign.center,
+                    maxLength:6,
+                    style:const TextStyle(
+                      fontSize:24,
+                      fontWeight:FontWeight.w900,
+                      letterSpacing:4),
+                    decoration:const InputDecoration(
+                      labelText:'Invite code',
+                      counterText:'',
+                      prefixIcon:Icon(Icons.key_rounded))),
+                  const SizedBox(height:18),
+
+                  SizedBox(
+                    height:50,
+                    child:FilledButton(
+                      onPressed:loading?null:join,
+                      child:Text(
+                        loading
+                          ?'Joining...'
+                          :hasSession
+                            ?'Join family'
+                            :createMode
+                              ?'Create account & join'
+                              :'Sign in & join'))),
+                ]))))));
+  }
 }
+
 
 class FamilyMembersPage extends StatefulWidget {
   const FamilyMembersPage({super.key});
@@ -2197,7 +2923,7 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
   List members=[], invites=[];
   Map<String,dynamic>? me;
   final email=TextEditingController();
-  String role='member';
+  String role='adult';
   bool loading=true;
 
   Future<void> load() async {
@@ -2211,7 +2937,7 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
           return status=='pending' || status=='created' || status=='sent';
         }).map((x){
           final m=Map<String,dynamic>.from(x);
-          if('${m['role']}'.toLowerCase()=='adult')m['role']='member';
+          if('${m['role']}'.toLowerCase()=='member')m['role']='adult';
           return m;
         }).toList();
       }
@@ -2235,7 +2961,7 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
   Future<void> invite() async {
     if(email.text.trim().isEmpty)return;
     try {
-      final d=await Api.post('/family/invitations',{'email':email.text.trim(),'role':role});
+      final d=await Api.post('/family/invitations',{'email':email.text.trim(),'role':role=='member'?'adult':role});
       email.clear();
       if(mounted) {
         await showDialog(context:context,builder:(c)=>AlertDialog(
@@ -2251,7 +2977,7 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
 
   Future<void> _inviteMember(Map<String,dynamic> m) async {
     final email=TextEditingController(text:'${m['login_email']??''}');
-    String role='member';
+    String role='adult';
     final ok=await showDialog<bool>(context:context,builder:(c)=>StatefulBuilder(
       builder:(c,setLocal)=>AlertDialog(
         title:Text('Invite ${m['name']} to Nexus'),
@@ -2264,11 +2990,11 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
             initialValue:role,
             decoration:InputDecoration(labelText:'App role'),
             items:const [
-              DropdownMenuItem(value:'member',child:Text('Member')),
+              DropdownMenuItem(value:'adult',child:Text('Member')),
               DropdownMenuItem(value:'viewer',child:Text('View only')),
               DropdownMenuItem(value:'admin',child:Text('Admin')),
             ],
-            onChanged:(v)=>setLocal(()=>role=v??'member'),
+            onChanged:(v)=>setLocal(()=>role=v??'adult'),
           ),
         ])),
         actions:[
@@ -2279,7 +3005,7 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
     ));
     if(ok!=true || email.text.trim().isEmpty)return;
     try{
-      final r=await Api.post('/family/dependents/${m['id']}/invite',{'email':email.text.trim(),'role':role});
+      final r=await Api.post('/family/dependents/${m['id']}/invite',{'email':email.text.trim(),'role':role=='member'?'adult':role});
       if(!mounted)return;
       final code='${r['invite_code']??''}';
       await showDialog(context:context,builder:(c)=>AlertDialog(
@@ -2366,7 +3092,7 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
           if(me?['is_admin']==true)FilledButton.icon(
             onPressed:()async{
               final controller=TextEditingController();
-              String inviteRole='member';
+              String inviteRole='adult';
               final ok=await showDialog<bool>(
                 context:c,builder:(d)=>StatefulBuilder(builder:(d,setLocal)=>AlertDialog(
                   title:const Text('Invite family member'),
@@ -2381,11 +3107,11 @@ class _FamilyMembersPageState extends State<FamilyMembersPage> {
                         initialValue:inviteRole,
                         decoration:InputDecoration(labelText:'Role'),
                         items:const[
-                          DropdownMenuItem(value:'member',child:Text('Member')),
+                          DropdownMenuItem(value:'adult',child:Text('Member')),
                           DropdownMenuItem(value:'viewer',child:Text('Viewer')),
                           DropdownMenuItem(value:'admin',child:Text('Family Admin')),
                         ],
-                        onChanged:(v)=>setLocal(()=>inviteRole=v??'member')),
+                        onChanged:(v)=>setLocal(()=>inviteRole=v??'adult')),
                     ])),
                   actions:[
                     TextButton(onPressed:()=>Navigator.pop(d,false),child:const Text('Cancel')),
@@ -2998,7 +3724,7 @@ class _ProfileFamilyPageState extends State<ProfileFamilyPage>{
 
   Future<void> _inviteMember(Map<String,dynamic> m) async {
     final email=TextEditingController(text:'${m['login_email']??''}');
-    String role='member';
+    String role='adult';
     final ok=await showDialog<bool>(context:context,builder:(c)=>StatefulBuilder(
       builder:(c,setLocal)=>AlertDialog(
         title:Text('Invite ${m['name']} to Nexus'),
@@ -3011,11 +3737,11 @@ class _ProfileFamilyPageState extends State<ProfileFamilyPage>{
             initialValue:role,
             decoration:InputDecoration(labelText:'App role'),
             items:const [
-              DropdownMenuItem(value:'member',child:Text('Member')),
+              DropdownMenuItem(value:'adult',child:Text('Member')),
               DropdownMenuItem(value:'viewer',child:Text('View only')),
               DropdownMenuItem(value:'admin',child:Text('Admin')),
             ],
-            onChanged:(v)=>setLocal(()=>role=v??'member'),
+            onChanged:(v)=>setLocal(()=>role=v??'adult'),
           ),
         ])),
         actions:[
@@ -3026,7 +3752,7 @@ class _ProfileFamilyPageState extends State<ProfileFamilyPage>{
     ));
     if(ok!=true || email.text.trim().isEmpty)return;
     try{
-      final r=await Api.post('/family/dependents/${m['id']}/invite',{'email':email.text.trim(),'role':role});
+      final r=await Api.post('/family/dependents/${m['id']}/invite',{'email':email.text.trim(),'role':role=='member'?'adult':role});
       if(!mounted)return;
       final code='${r['invite_code']??''}';
       await showDialog(context:context,builder:(c)=>AlertDialog(

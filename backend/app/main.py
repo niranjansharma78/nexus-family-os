@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from .auth import create_token, current_user, hash_password, verify_password
 from .database import Base, engine, get_db, IS_SQLITE
 from .models import Budget, Category, Expense, Family, FamilyInvitation, User, Income, RecurringExpense, RecurringPayment, Investment, CreditCardAccount, LoanAccount, FinancialBill, UserProfile, FamilyDependent, FamilyMemberState, FinancialAccount, StatementImportBatch, StatementTransaction, SavingsGoal, GoalContribution, SurplusAllocationPlan, TaxProfile, SurplusGoalAllocation, TaxDeductionRecord, InvestmentTransaction, GoalInvestmentLink, SmsTransactionCandidate, TransactionLearningRule
-from .schemas import BudgetUpsert, ExpenseCreate, ExpenseUpdate, InviteRequest, JoinFamilyRequest, LoginRequest, RegisterRequest, IncomeCreate, RecurringExpenseCreate, RecurringPaymentCreate, InvestmentCreate, AutoBudgetConfirm, CreditCardCreate, LoanCreate, BillCreate, ProfileUpdate, FamilyDependentCreate, FamilyMemberLinkRequest, FamilyMemberInviteRequest, FinancialAccountCreate, StatementExpenseConfirm, StatementIncomeConfirm, SavingsGoalCreate, GoalContributionCreate, SurplusAllocationConfirm, TaxProfileUpsert, SurplusGoalAllocationInput, TaxDeductionCreate, InvestmentExecutionCreate, InvestmentValueUpdate, GoalInvestmentLinkCreate, SimpleGoalAllocationRequest, SimpleInvestmentAllocationRequest, CurrencyUpdate, StatementLoanConfirm, SmsCandidateImportRequest, SmsCandidateClassify, TransactionRuleUpsert
+from .schemas import BudgetUpsert, ExpenseCreate, ExpenseUpdate, InviteRequest, JoinFamilyRequest, LoginRequest, RegisterRequest, IncomeCreate, RecurringExpenseCreate, RecurringPaymentCreate, InvestmentCreate, AutoBudgetConfirm, CreditCardCreate, LoanCreate, BillCreate, ProfileUpdate, FamilyDependentCreate, FamilyMemberLinkRequest, FamilyMemberInviteRequest, FinancialAccountCreate, StatementExpenseConfirm, StatementIncomeConfirm, SavingsGoalCreate, GoalContributionCreate, SurplusAllocationConfirm, TaxProfileUpsert, SurplusGoalAllocationInput, TaxDeductionCreate, InvestmentExecutionCreate, InvestmentValueUpdate, GoalInvestmentLinkCreate, SimpleGoalAllocationRequest, SimpleInvestmentAllocationRequest, CurrencyUpdate, StatementLoanConfirm, SmsCandidateImportRequest, SmsCandidateClassify, TransactionRuleUpsert, CloudInviteAcceptRequest
 from .transaction_intelligence import classify_basic, apply_rules, opposite_pair_query, normalize_text
 
 
@@ -940,7 +940,17 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return {"id": user.id, "name": user.name, "email": user.email, "family_id": user.family_id,
             "family_name": family.name if family else "", "currency_code": (family.currency_code if family else "INR"),
             "is_admin": user.is_admin, "role": user.role,
-            "subscription_plan": (user.subscription_plan or "free").lower(),
+            "subscription_plan": (
+                (family.subscription_plan if family and family.subscription_plan else None)
+                or user.subscription_plan
+                or "free"
+            ).lower(),
+            "personal_subscription_plan": (user.subscription_plan or "free").lower(),
+            "family_subscription_plan": (
+                family.subscription_plan if family and family.subscription_plan else "free"
+            ).lower(),
+            "profile_setup_completed": bool(user.profile_setup_completed),
+            "member_setup_required": not bool(user.profile_setup_completed),
             "gender": p.gender if p else "", "dob": p.dob if p else None, "age": age,
             "relationship": p.family_relationship if p else "Family Member",
             "occupation_type": p.occupation_type if p else "",
@@ -1004,6 +1014,11 @@ def family_members(user: User = Depends(current_user), db: Session = Depends(get
 
     # Master family-person records. If linked to a login, expose that login on the same person.
     for d in dependents:
+        pending_invite=db.query(FamilyInvitation).filter(
+            FamilyInvitation.family_id==user.family_id,
+            FamilyInvitation.family_member_id==d.id,
+            FamilyInvitation.status=="pending"
+        ).order_by(FamilyInvitation.id.desc()).first()
         age=None
         if d.dob:
             age=today.year-d.dob.year-((today.month,today.day)<(d.dob.month,d.dob.day))
@@ -1036,8 +1051,9 @@ def update_profile(payload: ProfileUpdate, user: User = Depends(current_user), d
     p.family_relationship = values.pop("relationship", "Family Member")
     for key, value in values.items():
         setattr(p, key, value)
+    user.profile_setup_completed=True
     db.commit()
-    return {"message":"Profile updated"}
+    return {"message":"Profile updated","profile_setup_completed":True}
 
 
 @app.put("/family/users/{member_user_id}/profile")
@@ -1063,22 +1079,65 @@ def admin_edit_login_member(member_user_id:int,payload:ProfileUpdate,user:User=D
     db.commit()
     return {"message":"Family member updated"}
 
+def _detach_user_to_private_family(member:User,db:Session):
+    """Detach cloud login from current family while preserving historic family transactions."""
+    old_family_id=member.family_id
+    old_family=db.get(Family,old_family_id)
+    private_family=Family(
+        name=f"{member.name or 'Nexus User'}'s Family",
+        currency_code=(old_family.currency_code if old_family and old_family.currency_code else "INR")
+    )
+    db.add(private_family)
+    db.flush()
+
+    member.family_id=private_family.id
+    member.role="admin"
+    member.is_admin=True
+
+    state=db.query(FamilyMemberState).filter(
+        FamilyMemberState.user_id==member.id,
+        FamilyMemberState.family_id==old_family_id
+    ).first()
+    if state:
+        state.is_active=False
+        state.removed_at=datetime.utcnow()
+
+    db.query(FamilyInvitation).filter(
+        FamilyInvitation.family_id==old_family_id,
+        FamilyInvitation.email==member.email,
+        FamilyInvitation.status!="accepted"
+    ).update({"status":"cancelled"},synchronize_session=False)
+
+    return private_family.id
+
 @app.delete("/family/users/{member_user_id}/remove")
 def remove_login_family_member(member_user_id:int,user:User=Depends(current_user),db:Session=Depends(get_db)):
     if not user.is_admin:
         raise HTTPException(status_code=403,detail="Only family admin can remove family members")
     if member_user_id==user.id:
         raise HTTPException(status_code=400,detail="You cannot remove your own admin account")
-    member=db.query(User).filter(User.id==member_user_id,User.family_id==user.family_id).first()
+
+    member=db.query(User).filter(
+        User.id==member_user_id,
+        User.family_id==user.family_id
+    ).first()
     if not member:
         raise HTTPException(status_code=404,detail="Family member not found")
-    state=db.query(FamilyMemberState).filter(FamilyMemberState.user_id==member.id).first()
-    if not state:
-        state=FamilyMemberState(family_id=user.family_id,user_id=member.id,is_active=False,removed_at=datetime.utcnow());db.add(state)
-    else:
-        state.is_active=False;state.removed_at=datetime.utcnow()
+
+    linked=db.query(FamilyDependent).filter(
+        FamilyDependent.family_id==user.family_id,
+        FamilyDependent.linked_user_id==member.id
+    ).all()
+    for d in linked:
+        d.linked_user_id=None
+
+    _detach_user_to_private_family(member,db)
     db.commit()
-    return {"message":"Member removed from active family view; financial history preserved"}
+    return {
+        "message":"Member removed and app access detached",
+        "historical_records_preserved":True
+    }
+
 
 @app.post("/family/dependents")
 def add_family_dependent(payload: FamilyDependentCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1102,10 +1161,45 @@ def edit_family_dependent(dependent_id:int,payload:FamilyDependentCreate,user:Us
 
 @app.delete("/family/dependents/{dependent_id}")
 def remove_family_dependent(dependent_id:int,user:User=Depends(current_user),db:Session=Depends(get_db)):
-    if not user.is_admin: raise HTTPException(status_code=403,detail="Only family admin can remove family members")
-    d=db.query(FamilyDependent).filter(FamilyDependent.id==dependent_id,FamilyDependent.family_id==user.family_id).first()
-    if not d: raise HTTPException(status_code=404,detail="Family member not found")
-    db.delete(d);db.commit();return {"message":"Family member removed"}
+    if not user.is_admin:
+        raise HTTPException(status_code=403,detail="Only family admin can remove family members")
+
+    d=db.query(FamilyDependent).filter(
+        FamilyDependent.id==dependent_id,
+        FamilyDependent.family_id==user.family_id
+    ).first()
+    if not d:
+        raise HTTPException(status_code=404,detail="Family member not found")
+
+    linked_user=None
+    if d.linked_user_id:
+        linked_user=db.query(User).filter(
+            User.id==d.linked_user_id,
+            User.family_id==user.family_id
+        ).first()
+
+    db.query(FamilyInvitation).filter(
+        FamilyInvitation.family_id==user.family_id,
+        FamilyInvitation.family_member_id==d.id
+    ).update(
+        {"status":"cancelled","family_member_id":None},
+        synchronize_session=False
+    )
+
+    d.linked_user_id=None
+    db.flush()
+
+    if linked_user:
+        _detach_user_to_private_family(linked_user,db)
+
+    db.delete(d)
+    db.commit()
+    return {
+        "message":"Family member removed",
+        "app_access_detached":bool(linked_user),
+        "historical_records_preserved":True
+    }
+
 
 @app.get("/family/link-candidates")
 def family_link_candidates(user:User=Depends(current_user),db:Session=Depends(get_db)):
@@ -1152,17 +1246,24 @@ def invite_family_member(dependent_id:int,payload:FamilyMemberInviteRequest,user
     if not d:
         raise HTTPException(status_code=404,detail="Family member not found")
     if d.linked_user_id:
-        raise HTTPException(status_code=409,detail="This family member already has an active login")
+        linked=db.query(User).filter(
+            User.id==d.linked_user_id,
+            User.family_id==user.family_id
+        ).first()
+        if linked:
+            raise HTTPException(status_code=409,detail="This family member already has an active login")
+        d.linked_user_id=None
+        db.flush()
     email=payload.email.lower().strip()
     role=payload.role.lower()
+    if role=='member': role='adult'
     if role not in VALID_ROLES:
         raise HTTPException(status_code=400,detail="Invalid role")
     existing_user=db.query(User).filter(User.email==email).first()
-    if existing_user:
-        if existing_user.family_id!=user.family_id:
-            raise HTTPException(status_code=409,detail="Email belongs to another family")
+    if existing_user and existing_user.family_id==user.family_id:
         d.linked_user_id=existing_user.id
         existing_user.name=d.name
+        existing_user.profile_setup_completed=False
         p=db.query(UserProfile).filter(UserProfile.user_id==existing_user.id).first()
         if not p:
             p=UserProfile(user_id=existing_user.id);db.add(p)
@@ -1205,9 +1306,12 @@ def family_tree(user: User = Depends(current_user), db: Session = Depends(get_db
 def create_invitation(payload: InviteRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
     if not user.is_admin: raise HTTPException(403, "Only a family admin can invite members")
     role = payload.role.lower()
+    if role=='member': role='adult'
     if role not in VALID_ROLES: raise HTTPException(400, "Invalid role")
-    email = payload.email.lower()
-    if db.query(User).filter(User.email == email).first(): raise HTTPException(409, "Email already registered")
+    email = payload.email.lower().strip()
+    registered=db.query(User).filter(User.email == email).first()
+    if registered and registered.family_id==user.family_id:
+        raise HTTPException(409, "This person is already in your family")
     existing = db.query(FamilyInvitation).filter(FamilyInvitation.family_id == user.family_id,
         FamilyInvitation.email == email, FamilyInvitation.status == "pending").first()
     if existing:
@@ -1216,6 +1320,54 @@ def create_invitation(payload: InviteRequest, user: User = Depends(current_user)
                            invite_code=secrets.token_hex(3).upper(), created_by=user.id)
     db.add(inv); db.commit(); db.refresh(inv)
     return {"invite_code": inv.invite_code, "email": inv.email, "role": inv.role, "status": inv.status}
+
+@app.post("/family/invitations/accept")
+def accept_cloud_invitation(
+    payload:CloudInviteAcceptRequest,
+    user:User=Depends(current_user),
+    db:Session=Depends(get_db)
+):
+    code=(payload.invite_code or "").strip().upper()
+    if not code:
+        raise HTTPException(400,"Invite code is required")
+    inv=db.query(FamilyInvitation).filter(
+        FamilyInvitation.invite_code==code,
+        FamilyInvitation.status=="pending"
+    ).first()
+    if not inv:
+        raise HTTPException(404,"Valid invitation not found")
+    if (inv.email or "").strip().lower() != (user.email or "").strip().lower():
+        raise HTTPException(403,"This invitation was sent to a different email address")
+    if user.family_id==inv.family_id:
+        inv.status="accepted";db.commit()
+        return {"message":"You are already in this family","family_id":inv.family_id}
+
+    old_family_id=user.family_id
+    user.family_id=inv.family_id
+    user.role=inv.role
+    user.is_admin=(inv.role=="admin")
+    user.profile_setup_completed=False
+    inv.status="accepted"
+
+    if inv.family_member_id:
+        d=db.query(FamilyDependent).filter(
+            FamilyDependent.id==inv.family_member_id,
+            FamilyDependent.family_id==inv.family_id
+        ).first()
+        if d:
+            d.linked_user_id=user.id
+            user.name=d.name
+            p=db.query(UserProfile).filter(UserProfile.user_id==user.id).first()
+            if not p:
+                p=UserProfile(user_id=user.id);db.add(p)
+            p.gender=d.gender;p.dob=d.dob;p.family_relationship=d.family_relationship
+            p.occupation_type=d.occupation_type;p.occupation_detail=d.occupation_detail
+            p.health_insurance_status=d.health_insurance_status;p.health_insurer=d.health_insurer
+            p.health_cover_amount=d.health_cover_amount;p.health_renewal_date=d.health_renewal_date
+
+    db.commit()
+    return {"message":"Family invitation accepted","family_id":inv.family_id,
+            "role":user.role,"previous_family_id":old_family_id}
 
 @app.get("/family/invitations")
 def invitations(user: User = Depends(current_user), db: Session = Depends(get_db)):

@@ -19,6 +19,9 @@ class InviteRequest(BaseModel):
     email: EmailStr
     role: str = "member"
 
+class CloudInviteAcceptRequest(BaseModel):
+    invite_code: str
+
 class JoinFamilyRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: EmailStr

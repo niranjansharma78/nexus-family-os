@@ -8,6 +8,8 @@ class Family(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     currency_code: Mapped[str] = mapped_column(String(10), default="INR")
+    # Family-level commercial entitlement. One family subscription can unlock shared Plus/AI features.
+    subscription_plan: Mapped[str] = mapped_column(String(20), default="free")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 class User(Base):
@@ -22,6 +24,7 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(Boolean, default=True)
     role: Mapped[str] = mapped_column(String(30), default="admin")
     subscription_plan: Mapped[str] = mapped_column(String(20), default="free")
+    profile_setup_completed: Mapped[bool] = mapped_column(Boolean, default=True)
     family = relationship("Family")
 
 class FamilyInvitation(Base):

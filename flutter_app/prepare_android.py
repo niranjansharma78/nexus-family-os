@@ -364,6 +364,13 @@ nexus_mark="""<?xml version="1.0" encoding="utf-8"?>
 # Adaptive launcher icon for modern Android.
 (res/"mipmap-anydpi-v26").mkdir(parents=True,exist_ok=True)
 (res/"drawable/nexus_launcher_foreground.xml").write_text(nexus_mark,encoding="utf-8")
+(res/"drawable/nexus_launcher_foreground_safe.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/nexus_launcher_foreground"
+          android:left="20dp" android:top="20dp"
+          android:right="20dp" android:bottom="20dp" />
+</layer-list>
+""",encoding="utf-8")
 colors_path=res/"values/colors.xml"
 colors_path.write_text("""<?xml version="1.0" encoding="utf-8"?>
 <resources>
@@ -373,7 +380,7 @@ colors_path.write_text("""<?xml version="1.0" encoding="utf-8"?>
 adaptive="""<?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background android:drawable="@color/nexus_launcher_bg"/>
-    <foreground android:drawable="@drawable/nexus_launcher_foreground"/>
+    <foreground android:drawable="@drawable/nexus_launcher_foreground_safe"/>
 </adaptive-icon>
 """
 (res/"mipmap-anydpi-v26/ic_launcher.xml").write_text(adaptive,encoding="utf-8")
