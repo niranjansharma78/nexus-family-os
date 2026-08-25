@@ -1,0 +1,5 @@
+{
+  "API_BASE_URL": "http://192.168.0.125:8000",
+  "SUPABASE_URL": "https://lgualbhrsqvcztdhveig.supabase.co",
+  "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_BPUIC5s1zYzJu4npoLRKBw_GqVCEdNs"
+}

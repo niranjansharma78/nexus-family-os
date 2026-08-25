@@ -9,12 +9,29 @@ import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fl_chart/fl_chart.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'file_bridge.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  const supabaseUrl=String.fromEnvironment('SUPABASE_URL');
+  const supabaseKey=String.fromEnvironment('SUPABASE_PUBLISHABLE_KEY');
+  if(supabaseUrl.isEmpty || supabaseKey.isEmpty){
+    throw StateError('SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required.');
+  }
+  await Supabase.initialize(url:supabaseUrl,anonKey:supabaseKey);
   CurrencyState.autoDetect();
   runApp(const NexusApp());
+}
+
+class NexusAuth {
+  static SupabaseClient get client=>Supabase.instance.client;
+  static Future<void> signOut()async{
+    await client.auth.signOut();
+    Api.token=null;
+    final prefs=await SharedPreferences.getInstance();
+    await prefs.remove('token');
+  }
 }
 
 class NexusRefresh {
@@ -465,19 +482,17 @@ class _NexusSplashGateState extends State<NexusSplashGate>{
   }
   Future<void> _start()async{
     await Future.delayed(const Duration(milliseconds:1550));
-    final prefs=await SharedPreferences.getInstance();
-    final saved=prefs.getString('token');
     Widget next=const LoginPage();
-    if(saved!=null && saved.isNotEmpty){
-      Api.token=saved;
+    final session=Supabase.instance.client.auth.currentSession;
+    if(session!=null){
+      Api.token=session.accessToken;
       try{
         await Api.get('/me');
         next=await NexusOnboarding.isDone()
           ?const DashboardPage()
           :const NexusSetupWizard();
       }catch(_){
-        await prefs.remove('token');
-        Api.token=null;
+        await NexusAuth.signOut();
       }
     }
     if(mounted)Navigator.pushReplacement(
@@ -588,10 +603,11 @@ class _LoginPageState extends State<LoginPage> {
   Future<void> login() async {
     setState(() => loading = true);
     try {
-      final d = await Api.post('/auth/login', {'email': email.text.trim(), 'password': password.text});
-      Api.token = d['access_token'];
-      final p = await SharedPreferences.getInstance();
-      await p.setString('token', Api.token!);
+      final response=await Supabase.instance.client.auth.signInWithPassword(
+        email:email.text.trim(),password:password.text);
+      if(response.session==null)throw Exception('Supabase did not return a session');
+      Api.token=response.session!.accessToken;
+      await Api.get('/me');
       if(mounted){
         final done=await NexusOnboarding.isDone();
         Navigator.pushReplacement(
@@ -748,14 +764,19 @@ class _RegisterPageState extends State<RegisterPage> {
   Future<void> register() async {
     setState(() => loading = true);
     try {
-      final d = await Api.post('/auth/register', {
-        'name': name.text,
-        'family_name': family.text,
-        'email': email.text.trim(),
-        'password': password.text,
-        'currency_code': CurrencyState.code,
-      });
-      Api.token = d['access_token'];
+      final response=await Supabase.instance.client.auth.signUp(
+        email:email.text.trim(),
+        password:password.text,
+        data:{
+          'full_name':name.text.trim(),
+          'family_name':family.text.trim(),
+          'currency_code':CurrencyState.code,
+        });
+      if(response.session==null){
+        throw Exception('Account created. Confirm the email before signing in.');
+      }
+      Api.token=response.session!.accessToken;
+      await Api.get('/me');
       if (mounted) Navigator.pushAndRemoveUntil(context, MaterialPageRoute(builder: (_) => const DashboardPage()), (_) => false);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
@@ -7159,9 +7180,7 @@ class _MorePageState extends State<MorePage> {
     Api.get('/me').then((d){if(mounted)setState(()=>me=Map<String,dynamic>.from(d));});
   }
   Future<void> logout() async {
-    final prefs=await SharedPreferences.getInstance();
-    await prefs.remove('token');
-    Api.token=null;
+    await NexusAuth.signOut();
     if(mounted) Navigator.pushAndRemoveUntil(context,MaterialPageRoute(builder:(_)=>const LoginPage()),(_)=>false);
   }
   @override Widget build(BuildContext c)=>Scaffold(

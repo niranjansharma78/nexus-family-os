@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 
 from .database import get_db
-from .models import User, Family
+from .models import User, Family, Category
 
 # v2.7 legacy token support remains temporarily available during migration.
 SECRET_KEY = os.getenv("LEGACY_JWT_SECRET", "change-this-in-production")
@@ -157,7 +157,11 @@ def _provision_cloud_user(db: Session, claims: dict) -> User:
             return user
 
     # Brand-new cloud user gets a private family workspace automatically.
-    family = Family(name=f"{name}'s Family")
+    family_name=(meta.get("family_name") or f"{name}'s Family").strip()[:120]
+    currency=(meta.get("currency_code") or "INR").upper()
+    if currency not in {"INR","USD","GBP","EUR","AED"}:
+        currency="INR"
+    family=Family(name=family_name,currency_code=currency)
     db.add(family)
     db.flush()
     user = User(
@@ -171,6 +175,12 @@ def _provision_cloud_user(db: Session, claims: dict) -> User:
         subscription_plan="free",
     )
     db.add(user)
+    db.flush()
+    default_categories=[
+        "Food","Groceries","Housing","Utilities","Transport","Healthcare",
+        "Education","Insurance","Entertainment","Shopping","Travel","EMI / Loan","Other"
+    ]
+    db.add_all([Category(family_id=family.id,name=x) for x in default_categories])
     db.commit()
     db.refresh(user)
     return user
